@@ -893,6 +893,7 @@ defmodule Ash.Changeset do
            %Ash.Changeset{} = changeset <- require_arguments(changeset, action),
            %Ash.Changeset{} = changeset <- atomic_changes(changeset, action),
            %Ash.Changeset{} = changeset <- atomic_update(changeset, opts[:atomic_update] || []),
+           %Ash.Changeset{} = changeset <- literal_atomics_as_attributes(changeset, opts),
            %Ash.Changeset{} = changeset <-
              Ash.Changeset.set_context(changeset, %{
                changed?:
@@ -921,6 +922,40 @@ defmodule Ash.Changeset do
 
       changeset ->
         clear_phase(changeset)
+    end
+  end
+
+  # When many changesets are applied in one statement (`update_many`), an atomic holding a plain
+  # value (an embedded resource cast atomically, or what a change like `set_attribute` evaluated)
+  # differs per record and would split the batch into one statement per record. Such a value is
+  # each record's own incoming value, so it is written as an attribute instead, constrained as an
+  # atomic would have been.
+  defp literal_atomics_as_attributes(changeset, opts) do
+    if opts[:reference_changes_via_conflict?] do
+      {literals, atomics} =
+        Enum.split_with(changeset.atomics, fn {_key, value} -> not Ash.Expr.expr?(value) end)
+
+      Enum.reduce(literals, %{changeset | atomics: atomics}, &literal_attribute/2)
+    else
+      changeset
+    end
+  end
+
+  defp literal_attribute({key, value}, changeset) do
+    attribute = Ash.Resource.Info.attribute(changeset.resource, key)
+
+    constrained =
+      if key in changeset.no_atomic_constraints,
+        do: {:ok, value},
+        else: Ash.Type.apply_constraints(attribute.type, value, attribute.constraints)
+
+    case constrained do
+      {:ok, value} ->
+        %{changeset | attributes: Map.put(changeset.attributes, key, value)}
+        |> store_casted_attribute(key, value, true)
+
+      {:error, error} ->
+        add_invalid_errors(value, :attribute, changeset, attribute, error)
     end
   end
 

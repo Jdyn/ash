@@ -66,6 +66,15 @@ defmodule Ash.Test.Actions.UpdateManyLiteralValuesTest do
     end
   end
 
+  defmodule Byline do
+    @moduledoc false
+    use Ash.Resource, data_layer: :embedded
+
+    attributes do
+      attribute :name, :string, public?: true, constraints: [max_length: 10]
+    end
+  end
+
   defmodule Post do
     @moduledoc false
     use Ash.Resource, domain: Domain, data_layer: RecordingDataLayer
@@ -77,6 +86,11 @@ defmodule Ash.Test.Actions.UpdateManyLiteralValuesTest do
         primary? true
         accept [:published_at, :slug, :score]
       end
+
+      update :sign do
+        accept [:byline]
+        change set_attribute(:signed_at, &Post.clock/0)
+      end
     end
 
     attributes do
@@ -84,6 +98,8 @@ defmodule Ash.Test.Actions.UpdateManyLiteralValuesTest do
       attribute :published_at, :utc_datetime_usec, allow_nil?: false, public?: true
       attribute :slug, Slug, public?: true, constraints: [lowercase?: true]
       attribute :score, :integer, public?: true, constraints: [min: 0]
+      attribute :byline, Byline, public?: true
+      attribute :signed_at, :utc_datetime_usec, public?: true
 
       update_timestamp :updated_at,
         default: &__MODULE__.clock/0,
@@ -146,5 +162,29 @@ defmodule Ash.Test.Actions.UpdateManyLiteralValuesTest do
 
       assert result.status == :error
     end
+  end
+
+  test "embedded values and values a change evaluates are written in one update_many call" do
+    result =
+      1..3
+      |> Enum.map(&{post(&1), %{byline: %{name: "writer #{&1}"}}})
+      |> Ash.update_many(Post, :sign, return_records?: true, return_errors?: true)
+
+    assert result.status == :success
+    assert_receive {:update_many, changesets}
+    refute_receive {:update_many, _}
+    assert length(changesets) == 3
+
+    for %{id: id} = record <- result.records do
+      assert record.byline.name == "writer #{id}"
+      assert %DateTime{} = record.signed_at
+    end
+
+    result =
+      Ash.update_many([{post(1), %{byline: %{name: "far too long a name"}}}], Post, :sign,
+        return_errors?: true
+      )
+
+    assert result.status == :error
   end
 end
