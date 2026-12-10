@@ -115,14 +115,17 @@ defmodule Ash.Actions.Update.UpdateMany do
     Ash.DataLayer.transaction(
       resource,
       fn ->
+        {atomic, refused, before_batch_notifications} =
+          run_before_batches(resource, action, pkey, atomic, opts)
+
         {atomic_records, atomic_errors, atomic_notifications} =
           run_atomic(resource, action, pkey, atomic, opts)
 
         {manual_records, manual_errors, manual_notifications} =
           run_manual(resource, action, strategy, fallback, opts)
 
-        {atomic_records ++ manual_records, atomic_errors ++ manual_errors,
-         atomic_notifications ++ manual_notifications}
+        {atomic_records ++ manual_records, refused ++ atomic_errors ++ manual_errors,
+         before_batch_notifications ++ atomic_notifications ++ manual_notifications}
       end,
       opts[:timeout],
       %{
@@ -439,35 +442,123 @@ defmodule Ash.Actions.Update.UpdateMany do
     )
   end
 
-  # The merge path runs the hooks an atomic bulk update runs after its write that need nothing the
-  # MERGE can't provide: after_action and *unconditional* after_batch (applies to every row).
+  # The merge path runs the hooks of every change that applies to the changeset unconditionally:
+  # before_batch before its write (`run_before_batches/5`), and after_action and after_batch after
+  # it. A change's `where` the changeset alone settles (`action_is`, its arguments, its actor) is
+  # such a condition: true, the change applies unconditionally; false, it doesn't apply at all.
   #
   # Everything else goes to the `bulk_update` fallback, whose update is a join-capable `SELECT`:
-  #   * before_batch — not part of an atomic write.
-  #   * conditional hooks — a hook gated by a `where` needs that condition evaluated with both the
+  #   * hooks of a change whose `where` needs the row: that condition is evaluated with both the
   #     old (`ref`) and new (`atomic_ref`) row values together, which only exist during the update
   #     statement; a MERGE can't surface that (its RETURNING can't join, and is post-update only).
   #   * after_transaction — runs post-commit.
   # (before_action already forces the changeset non-atomic, so it never reaches here.)
   defp merge_runnable?(%Ash.Changeset{} = changeset) do
     Enum.empty?(changeset.after_transaction) and
-      not action_needs_fallback_for_hooks?(changeset.resource, changeset.action)
+      not Enum.any?(changes(changeset.resource, changeset.action), fn
+        %{change: {module, _opts}, where: where} ->
+          hooks?(module) and condition(where, changeset) not in [true, false]
+
+        _ ->
+          false
+      end)
   end
 
-  defp action_needs_fallback_for_hooks?(resource, action) do
-    (action.changes ++ Ash.Resource.Info.changes(resource, action.type))
-    |> Enum.any?(fn
-      %{change: {module, _opts}} = change ->
-        module.has_before_batch?() or
-          (conditional_change?(change) and (module.has_after_batch?() or module.has_change?()))
+  defp hooks?(module),
+    do: module.has_before_batch?() or module.has_after_batch?() or module.has_change?()
 
-      _ ->
-        false
-    end)
+  defp changes(resource, action),
+    do: action.changes ++ Ash.Resource.Info.changes(resource, action.type)
+
+  defp condition(where, changeset) do
+    context = %{
+      actor: changeset.context[:private][:actor],
+      tenant: changeset.tenant,
+      authorize?: changeset.context[:private][:authorize?] || false,
+      tracer: changeset.context[:private][:tracer]
+    }
+
+    case Ash.Changeset.atomic_condition(where || [], changeset, context) do
+      {:atomic, condition} when is_boolean(condition) -> condition
+      _needs_the_row -> :needs_the_row
+    end
   end
 
-  defp conditional_change?(%{where: where}), do: where not in [[], nil]
-  defp conditional_change?(_), do: false
+  # Runs, as the stream path does before its write, the before_batch of each change that applies
+  # to the changesets the merge path writes, with the options each changeset fills in. A changeset
+  # a before_batch invalidates is refused rather than written.
+  defp run_before_batches(_resource, _action, _pkey, [], _opts), do: {[], [], []}
+
+  defp run_before_batches(resource, action, pkey, atomic, opts) do
+    context =
+      struct(Ash.Resource.Change.Context, %{
+        bulk?: true,
+        source_context: hd(atomic).changeset.context,
+        actor: opts[:actor],
+        tenant: opts[:tenant],
+        tracer: opts[:tracer],
+        authorize?: opts[:authorize?]
+      })
+
+    {atomic, notifications} =
+      resource
+      |> changes(action)
+      |> Enum.filter(fn
+        %{change: {module, _opts}} -> module.has_before_batch?() and module.has_batch_change?()
+        _validation -> false
+      end)
+      |> Enum.reduce({atomic, []}, fn change, {atomic, notifications} ->
+        before_batch(change, atomic, pkey, context, opts, notifications)
+      end)
+
+    {valid, invalid} = Enum.split_with(atomic, & &1.changeset.valid?)
+
+    {valid,
+     Enum.map(invalid, &Ash.Error.to_error_class(&1.changeset.errors, changeset: &1.changeset)),
+     notifications}
+  end
+
+  defp before_batch(
+         %{change: {module, change_opts}, where: where},
+         atomic,
+         pkey,
+         context,
+         opts,
+         notifications
+       ) do
+    {applying, others} =
+      Enum.split_with(atomic, &(&1.changeset.valid? and condition(where, &1.changeset) == true))
+
+    {ran, notifications} =
+      applying
+      |> Enum.group_by(fn target ->
+        Ash.Actions.Update.Bulk.change_callback_opts(
+          module,
+          change_opts,
+          opts[:actor],
+          target.changeset
+        )
+      end)
+      |> Enum.reduce({[], notifications}, fn {change_opts, targets}, {ran, notifications} ->
+        changesets = Enum.map(targets, & &1.changeset)
+
+        if Ash.Resource.Change.batch_callbacks?(module, changesets, change_opts, context) do
+          {changesets, new_notifications} =
+            module
+            |> Ash.Resource.Change.before_batch(changesets, change_opts, context)
+            |> Enum.split_with(&is_struct(&1, Ash.Changeset))
+
+          by_pkey = Map.new(changesets, &{Map.take(&1.data, pkey), &1})
+
+          {Enum.map(targets, &%{&1 | changeset: Map.fetch!(by_pkey, &1.pkey)}) ++ ran,
+           notifications ++ new_notifications}
+        else
+          {targets ++ ran, notifications}
+        end
+      end)
+
+    {ran ++ others, notifications}
+  end
 
   defp initial_accumulator(opts) do
     %{

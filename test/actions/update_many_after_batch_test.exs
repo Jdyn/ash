@@ -69,6 +69,55 @@ defmodule Ash.Test.Actions.UpdateManyAfterBatchTest do
     end
   end
 
+  defmodule CheckBefore do
+    @moduledoc false
+    use Ash.Resource.Change
+
+    @impl true
+    def change(changeset, _opts, _context), do: changeset
+
+    @impl true
+    def atomic(changeset, _opts, _context), do: {:ok, changeset}
+
+    @impl true
+    def batch_change(changesets, _opts, _context), do: changesets
+
+    @impl true
+    def before_batch(changesets, _opts, _context) do
+      send(self(), {:before_batch, Enum.map(changesets, & &1.data.id)})
+
+      Enum.map(changesets, fn changeset ->
+        if changeset.data.id == 3,
+          do:
+            Ash.Changeset.add_error(changeset, field: :title, message: "refused before writing"),
+          else: changeset
+      end)
+    end
+  end
+
+  defmodule OnPublish do
+    @moduledoc false
+    use Ash.Resource.Change
+
+    @impl true
+    def change(changeset, _opts, _context) do
+      send(self(), :on_publish)
+      changeset
+    end
+
+    @impl true
+    def atomic(changeset, _opts, _context), do: {:ok, changeset}
+
+    @impl true
+    def batch_change(changesets, _opts, _context), do: changesets
+
+    @impl true
+    def after_batch(changesets_and_results, _opts, _context) do
+      send(self(), :on_publish)
+      Enum.map(changesets_and_results, fn {_changeset, result} -> {:ok, result} end)
+    end
+  end
+
   defmodule Post do
     @moduledoc false
     use Ash.Resource, domain: Domain, data_layer: RecordingDataLayer
@@ -81,6 +130,19 @@ defmodule Ash.Test.Actions.UpdateManyAfterBatchTest do
         accept [:title, :score]
         change ReportAttributes
       end
+
+      update :check do
+        accept [:title]
+        change CheckBefore
+      end
+
+      update :publish do
+        accept [:title]
+      end
+    end
+
+    changes do
+      change OnPublish, where: action_is(:publish)
     end
 
     attributes do
@@ -104,5 +166,21 @@ defmodule Ash.Test.Actions.UpdateManyAfterBatchTest do
       assert_receive {:after_batch, ^id, attributes}
       assert attributes == %{title: "post #{id}", score: id}
     end
+  end
+
+  test "before_batch hooks run before the one statement, and a change another action's condition rules out is skipped" do
+    result =
+      1..3
+      |> Enum.map(&{struct(Post, id: &1, title: "old", score: 0), %{title: "checked #{&1}"}})
+      |> Ash.update_many(Post, :check, return_records?: true, return_errors?: true)
+
+    assert_receive {:before_batch, ids}
+    assert Enum.sort(ids) == [1, 2, 3]
+    assert_receive {:update_many, changesets}
+    refute_receive {:update_many, _}
+    assert changesets |> Enum.map(& &1.data.id) |> Enum.sort() == [1, 2]
+    assert result.records |> Enum.map(& &1.id) |> Enum.sort() == [1, 2]
+    assert [%{errors: [%{message: "refused before writing"}]}] = result.errors
+    refute_received :on_publish
   end
 end
